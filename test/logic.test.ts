@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import {
   localDate, localTime, daysBetween, shiftDate, weekStart, weekday, shiftMonth, monthWeeks, volume, fmtVol, modeOf, measure, fmtMeasure, fmtSet, totalReps, bestSet, historyOf, weeklyTrend, monthlyTrend, hints,
   todayBlock, sessionAt, visibleExercises, lastEntryId, toLogText, parseLogText, defaultDoc, newExercise, slugId, removeExercise, restoreExercise,
-  renameExercise, setStep, stepOf, DEFAULT_STEP, ParseError,
-  DEFAULT_DAYS, LEGACY_DAYS, ANY_NAME, HYBRID_NAME, setAnyDay, setHybrid, setCheck, setDone, DONE_SET, lastDone, stalestFirst, dayName, nextDay, nextAfter, setRoutine, setRunDay, sessionDay, todayDay, setRun, addDay, renameDay, moveDay, removeDay,
+  renameExercise, findByName, sameNameGroups, mergeSameNames, chestBack, splitChestBack, setStep, stepOf, DEFAULT_STEP, ParseError,
+  DEFAULT_DAYS, LEGACY_DAYS, ANY_NAME, HYBRID_NAME, setAnyDay, setHybrid, setCheck, setBand, setDone, DONE_SET, lastDone, stalestFirst, dayName, nextDay, nextAfter, setRoutine, setRunDay, sessionDay, todayDay, setRun, addDay, renameDay, moveDay, removeDay,
 } from "../src/logic.ts";
 import type { SetRec, Doc, HistItem, Session } from "../src/logic.ts";
 
@@ -381,6 +381,37 @@ test("거부: step 줄 — 모르는 id, 형식, 양수 아님, 기록 뒤", () 
   rejects(HEAD + "2026-09-07 session\n%% step squat 5 %%\n", 4, /기록보다 앞/);
   assert.equal(parseLogText(HEAD + "%% step squat 2.5 %%\n").exercises[0].step, 2.5);
 });
+test("밴드(band): 방식 지정, 합계에 kg 없음, 했다만과 함께 쓰지 않음, 줄 왕복, 형식 거부", () => {
+  const doc = routineDoc(); // bench·row d1, squat d2, ohp d3
+  assert.equal(setBand(doc, "nope", true), false);
+  assert.equal(setCheck(doc, "ohp", true), true);
+  assert.equal(setBand(doc, "ohp", true), true); // 했다만이던 종목을 밴드로 바꾸면 했다만이 풀림, 루틴은 그대로
+  const ohp = doc.exercises.find(e => e.id === "ohp")!;
+  assert.deepEqual([ohp.band, ohp.check, ohp.routine], [true, undefined, "d3"]);
+  const hist = H(["2026-12-04", "50x12 50x12"], ["2026-12-01", "50x10 50x10"]);
+  assert.equal(modeOf(hist), "vol");
+  assert.equal(modeOf(hist, ohp), "band");
+  assert.equal(modeOf(H(["2026-12-04", "0x12"]), ohp), "band"); // 숫자 0이어도 밴드 종목은 밴드 기준
+  assert.equal(modeOf([], ohp), "band");
+  assert.equal(measure(hist[0].sets, "band"), 1200);
+  assert.equal(fmtMeasure(1200, "band"), "1,200");
+  assert.deepEqual(hints(hist, "2026-12-04", "2026-12-05", "band"), ["직전 총량 1,200, 그 전 1,000 (+200)"]);
+  assert.equal(weeklyTrend(hist, 8, "band")[0].total, 1200);
+  const text = toLogText(doc);
+  assert.ok(text.includes("%% routine ohp d3 %%\n%% band ohp %%\n"));
+  assert.deepEqual(parseLogText(text), doc);
+  // 했다만으로 바꾸면 밴드가 풀리고, 무게·횟수로 되돌리면 둘 다 없음
+  assert.equal(setCheck(doc, "ohp", true), true);
+  assert.deepEqual([ohp.band, ohp.check], [undefined, true]);
+  assert.equal(setBand(doc, "ohp", true), true);
+  assert.equal(setBand(doc, "ohp", false), true);
+  assert.ok(!toLogText(doc).includes("band") && !toLogText(doc).includes("check"));
+  rejects(HEAD + "%% band bench %%\n", 3, /band 줄 형식/);
+  rejects(HEAD + "%% band squat x %%\n", 3, /band 줄 형식/);
+  rejects(HEAD + "2026-09-07 session\n%% band squat %%\n", 4, /기록보다 앞/);
+  const both = parseLogText(HEAD + "%% check squat %%\n%% band squat %%\n").exercises[0];
+  assert.deepEqual([both.check, both.band], [undefined, true]);
+});
 test("맨몸(무게 0): 최근 세션이 모두 0 kg이면 총 반복으로 비교, 표시는 8회", () => {
   assert.equal(fmtSet({ kg: 0, reps: 8 }), "8회");
   assert.equal(fmtSet({ kg: 27.5, reps: 12 }), "27.5×12");
@@ -462,6 +493,47 @@ test("removeExercise: 기록 없으면 삭제, 있으면 숨김; 숨긴 종목�
   assert.equal(restoreExercise(doc, "squat"), true);
   assert.deepEqual(visibleExercises(doc).map(e => e.id), ["squat", "bench", "deadlift", "ohp", "pullup"]);
   assert.equal(restoreExercise(doc, "nope"), false);
+});
+test("같은 이름: 띄어쓰기 무시하고 찾기, 하나로 합치면 기록이 모두 옮겨 감", () => {
+  const doc = parseLogText(HEAD + [
+    "%% ex 푸쉬업 푸쉬업 %%", "%% ex 푸쉬업_2 푸쉬 업 %%", "%% step 푸쉬업_2 1 %%", "%% routine 푸쉬업_2 d1 %%",
+    "2026-11-19 session", "2026-11-19 푸쉬업 0x15 0x14",
+    "2026-11-25 session", "2026-11-25 squat 60x5", "2026-11-25 푸쉬업_2 0x12",
+    "2026-12-07 session", "2026-12-07 푸쉬업_2 0x20", "2026-12-07 푸쉬업 0x10", ""].join("\n"));
+  assert.equal(findByName(doc, " 푸쉬업 ")!.id, "푸쉬업");
+  assert.equal(findByName(doc, "푸쉬업", "푸쉬업")!.id, "푸쉬업_2");
+  assert.equal(findByName(doc, "푸쉬업 머신"), null);
+  assert.deepEqual(sameNameGroups(doc).map(g => g.map(e => e.id)), [["푸쉬업", "푸쉬업_2"]]);
+  doc.exercises.find(e => e.id === "푸쉬업")!.hidden = true;
+  mergeSameNames(doc);
+  assert.deepEqual(sameNameGroups(doc), []);
+  assert.deepEqual(doc.exercises.find(e => e.id === "푸쉬업"), { id: "푸쉬업", name: "푸쉬업", hidden: false, step: 1, routine: "d1" });
+  assert.deepEqual(historyOf(doc.sessions, "푸쉬업"), H(["2026-12-07", "0x10 0x20"], ["2026-11-25", "0x12"], ["2026-11-19", "0x15 0x14"]));
+  assert.deepEqual(doc.sessions[1].entries.map(e => e.id), ["squat", "푸쉬업"]);
+  assert.deepEqual(parseLogText(toLogText(doc)), doc);
+  // 기록 방식이 다르면 합치지 않지만, 같은 이름 등록은 막는다
+  const d2 = defaultDoc("x");
+  d2.exercises.push({ id: "a", name: "밴드컬", hidden: false, band: true }, { id: "b", name: "밴드컬", hidden: true });
+  assert.deepEqual(sameNameGroups(d2), []);
+  assert.equal(findByName(d2, "밴드컬", "a")!.id, "b");
+});
+test("가슴·등 나누기: 이름으로 갈라 가슴 바로 뒤에 등을 넣고, 한 번만", () => {
+  const doc = defaultDoc("x");
+  assert.equal(chestBack(doc), null); // 넣은 종목이 없으면 나눌 것도 없음
+  const add = (name: string, key: string) => { const e = newExercise(doc, name); doc.exercises.push(e); setRoutine(doc, e.id, key); };
+  const chest = ["체스트프레스머신", "팩덱플라이머신", "딥스머신", "푸쉬업", "덤벨 벤치프레스", "모르는 운동"];
+  const back = ["랫풀다운", "시티드로우", "체스트서포티드로우머신", "하이로우머신", "풀업", "풀오버 머신", "암풀다운"];
+  [...chest, ...back].forEach(n => add(n, "d1"));
+  add("페이스풀", "d3");
+  assert.equal(splitChestBack(doc), true);
+  assert.deepEqual(doc.days.map(d => d.name), ["가슴", "등", "하체", "어깨·팔"]);
+  const inDay = (n: string) => doc.exercises.filter(e => e.routine === doc.days.find(d => d.name === n)!.key).map(e => e.name);
+  assert.deepEqual(inDay("가슴"), chest);
+  assert.deepEqual(inDay("등"), back);
+  assert.deepEqual(inDay("어깨·팔"), ["페이스풀"]);
+  assert.equal(doc.runDay, "d2"); // 러닝은 그대로 하체
+  assert.equal(splitChestBack(doc), false);
+  assert.deepEqual(parseLogText(toLogText(doc)), doc);
 });
 test("renameExercise: 이름만 바뀌고 id·기록은 그대로; 빈 이름·모르는 id는 거부", () => {
   const doc = defaultDoc("2026-09-07T20:15:33+09:00");

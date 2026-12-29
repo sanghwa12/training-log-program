@@ -13,9 +13,10 @@ export const DEFAULT_STEP = 2.5; // 무게 칸을 정하지 않은 종목의 −
 /** 종목. 템플릿(A/B) 구분은 없다 — 오늘 할 종목은 사용자가 그때그때 고른다. hidden이면 목록에서만 뺀다(기록은 유지). */
 /** step = 그 기계의 무게 칸(kg). 없으면 DEFAULT_STEP. 파일에는 `%% step id kg %%` 줄로.
  *  routine = 이 종목이 속한 루틴 날. 파일에는 `%% routine id key %%` 줄로. */
-export type Exercise = { id: string; name: string; hidden: boolean; step?: number; routine?: string; any?: boolean; hybrid?: boolean; check?: boolean };
+export type Exercise = { id: string; name: string; hidden: boolean; step?: number; routine?: string; any?: boolean; hybrid?: boolean; check?: boolean; band?: boolean };
 /** any = 기타·종합: 어느 날에나 하는 종목(데드리프트, 복근 등). 순환에는 끼지 않는다. routine과 함께 쓰지 않는다. 파일에는 `%% anyday id %%`.
  *  hybrid = 하이브리드: 기타·종합과 같은 방식의 또 하나의 묶음(하이록스 등). routine·any와 함께 쓰지 않는다. 파일에는 `%% hybrid id %%`.
+ *  band = 튜빙밴드 종목: 무게 칸에 밴드에 적힌 숫자를 그대로 적는다(kg이 아님). 합계는 숫자×횟수이고 단위 없이 보여 준다. check와 함께 쓰지 않는다. 파일에는 `%% band id %%`.
  *  check = 했다·안 했다만 기록하는 종목(하이록스 등). 한 날의 기록 줄은 `0x1` 한 세트(DONE_SET). 파일에는 `%% check id %%`. */
 export const DONE_SET: SetRec = { kg: 0, reps: 1 };
 export const ANY_NAME = "기타·종합";
@@ -139,13 +140,13 @@ export const volume = (sets: SetRec[]): number => round2(sets.reduce((v, s) => v
 /** 1680 → "1,680". */
 export const fmtVol = (v: number): string => round2(v).toLocaleString("en-US");
 
-/** 진행 기준. vol = 총량(kg×횟수 합), reps = 총 반복(맨몸 종목). */
-export type Mode = "vol" | "reps";
+/** 진행 기준. vol = 총량(kg×횟수 합), reps = 총 반복(맨몸 종목), band = 밴드 숫자×횟수 합(단위 없음). */
+export type Mode = "vol" | "reps" | "band";
 export const totalReps = (sets: SetRec[]): number => sets.reduce((n, s) => n + s.reps, 0);
 /** 맨몸 = 무게 0. 가장 최근 세션이 모두 0 kg이면 그 종목은 총 반복으로 본다(지난 기록에 다른 무게가 섞여 있어도 반복끼리 비교). */
-export const modeOf = (hist: HistItem[]): Mode => (hist.length && hist[0].sets.every(s => s.kg === 0) ? "reps" : "vol");
+export const modeOf = (hist: HistItem[], ex?: { band?: boolean }): Mode => (ex?.band ? "band" : hist.length && hist[0].sets.every(s => s.kg === 0) ? "reps" : "vol");
 export const measure = (sets: SetRec[], mode: Mode): number => (mode === "reps" ? totalReps(sets) : volume(sets));
-export const fmtMeasure = (v: number, mode: Mode): string => (mode === "reps" ? `${v}회` : `${fmtVol(v)} kg`);
+export const fmtMeasure = (v: number, mode: Mode): string => (mode === "reps" ? `${v}회` : mode === "band" ? fmtVol(v) : `${fmtVol(v)} kg`);
 /** 세트 하나: 60×8, 맨몸이면 8회. */
 export const fmtSet = (s: SetRec): string => (s.kg === 0 ? `${s.reps}회` : `${s.kg}×${s.reps}`);
 
@@ -271,6 +272,48 @@ export function newExercise(doc: Doc, name: string): Exercise {
   return { id, name: clean, hidden: false };
 }
 
+/** 이름 비교용: 띄어쓰기와 대소문자를 무시한다("푸쉬 업" = "푸쉬업"). */
+const nameKey = (name: string): string => name.normalize("NFC").replace(/\s+/g, "").toLowerCase();
+
+/** 같은 이름의 종목(숨긴 것 포함). 이름을 바꾸는 중이면 그 종목 자신(exceptId)은 뺀다. 없으면 null. */
+export function findByName(doc: Doc, name: string, exceptId?: string): Exercise | null {
+  return doc.exercises.find(e => e.id !== exceptId && nameKey(e.name) === nameKey(name)) ?? null;
+}
+
+/** 이름이 같은 종목 묶음(둘 이상만, 파일 순서). 기록 방식이 다르면 숫자의 뜻이 달라 한 묶음으로 보지 않는다. */
+export function sameNameGroups(doc: Doc): Exercise[][] {
+  const m = new Map<string, Exercise[]>();
+  for (const e of doc.exercises) {
+    const k = `${e.check ? "check" : e.band ? "band" : "kg"} ${nameKey(e.name)}`;
+    m.set(k, [...(m.get(k) ?? []), e]);
+  }
+  return [...m.values()].filter(g => g.length > 1);
+}
+
+/** 이름이 같은 종목을 파일에서 먼저 나온 종목 하나로 합친다. 기록은 모두 옮기고, 같은 날 둘 다 했으면 세트를 이어 붙인다. */
+export function mergeSameNames(doc: Doc): void {
+  for (const [keep, ...rest] of sameNameGroups(doc)) {
+    for (const ex of rest) {
+      for (const s of doc.sessions) {
+        const from = s.entries.find(e => e.id === ex.id);
+        if (!from) continue;
+        const to = s.entries.find(e => e.id === keep.id);
+        if (to) { to.sets.push(...from.sets); s.entries.splice(s.entries.indexOf(from), 1); }
+        else from.id = keep.id;
+      }
+      // 남는 종목에 없는 설정만 가져온다. 한쪽이라도 목록에 보이면 보이게.
+      if (!keep.routine && !keep.any && !keep.hybrid) {
+        if (ex.routine) keep.routine = ex.routine;
+        if (ex.any) keep.any = true;
+        if (ex.hybrid) keep.hybrid = true;
+      }
+      if (keep.step == null && ex.step != null) keep.step = ex.step;
+      if (!ex.hidden) keep.hidden = false;
+      doc.exercises.splice(doc.exercises.indexOf(ex), 1);
+    }
+  }
+}
+
 /** 어느 세션에든 이 종목의 세트가 있는가. */
 export function hasRecords(doc: Doc, id: string): boolean {
   return doc.sessions.some(s => s.entries.some(e => e.id === id && e.sets.length > 0));
@@ -332,7 +375,15 @@ export function setHybrid(doc: Doc, id: string, on: boolean): boolean {
 export function setCheck(doc: Doc, id: string, on: boolean): boolean {
   const ex = doc.exercises.find(e => e.id === id);
   if (!ex) return false;
-  if (on) ex.check = true; else delete ex.check;
+  if (on) { ex.check = true; delete ex.band; } else delete ex.check;
+  return true;
+}
+
+/** 종목의 기록 방식을 '밴드'로 바꾸거나 되돌린다. 켜면 '했다만'은 풀린다. 지난 기록 줄은 그대로 둔다. 모르는 id는 false. */
+export function setBand(doc: Doc, id: string, on: boolean): boolean {
+  const ex = doc.exercises.find(e => e.id === id);
+  if (!ex) return false;
+  if (on) { ex.band = true; delete ex.check; } else delete ex.band;
   return true;
 }
 
@@ -409,6 +460,26 @@ export function removeDay(doc: Doc, key: string): number {
   for (const s of doc.sessions) if (s.day === key) delete s.day;
   if (doc.runDay === key) delete doc.runDay;
   return n;
+}
+
+/** "가슴·등" 날의 종목을 이름으로 가슴과 등으로 가른다. 어느 쪽인지 모르는 이름은 가슴. 그 날이나 종목이 없으면 null. */
+export function chestBack(doc: Doc): { key: string; chest: Exercise[]; back: Exercise[] } | null {
+  const day = doc.days.find(d => d.name === "가슴·등");
+  const mine = day ? doc.exercises.filter(e => e.routine === day.key) : [];
+  if (!day || !mine.length) return null;
+  const isBack = (e: Exercise): boolean => /풀|로우|데드/.test(e.name) && !/프레스|플라이|딥스|푸쉬|푸시/.test(e.name);
+  return { key: day.key, chest: mine.filter(e => !isBack(e)), back: mine.filter(isBack) };
+}
+
+/** "가슴·등" 날을 "가슴"으로 바꾸고 바로 뒤에 "등"을 넣어 등 종목을 옮긴다. 나눌 것이 없으면 false. */
+export function splitChestBack(doc: Doc): boolean {
+  const p = chestBack(doc);
+  if (!p) return false;
+  renameDay(doc, p.key, "가슴");
+  const back = addDay(doc, "등")!;
+  doc.days.splice(doc.days.findIndex(d => d.key === p.key) + 1, 0, doc.days.pop()!);
+  for (const e of p.back) e.routine = back;
+  return true;
 }
 
 /** 러닝이 대신하는 날을 정한다. null이면 러닝은 순서에 영향을 주지 않는다. 없는 날은 false. */
@@ -525,6 +596,7 @@ export function toLogText(doc: Doc): string {
     if (e.routine) lines.push(`%% routine ${e.id} ${e.routine} %%`);
     if (e.any) lines.push(`%% anyday ${e.id} %%`);
     if (e.hybrid) lines.push(`%% hybrid ${e.id} %%`);
+    if (e.band) lines.push(`%% band ${e.id} %%`);
     if (e.check) lines.push(`%% check ${e.id} %%`);
   }
   for (const s of doc.sessions) {
@@ -568,13 +640,22 @@ export function parseLogText(text: string): Doc {
       if (line.length < 4 || !line.endsWith("%%")) throw new ParseError(ln, "닫는 %% 가 없음");
       const body = line.slice(2, -2).trim();
       const kw = body.split(/\s+/)[0];
-      if (!["ex", "hidden", "step", "routine", "day", "run", "rday", "runday", "anyday", "hybrid", "check"].includes(kw)) continue; // 그 밖의 주석은 무시
+      if (!["ex", "hidden", "step", "routine", "day", "run", "rday", "runday", "anyday", "hybrid", "check", "band"].includes(kw)) continue; // 그 밖의 주석은 무시
       const t = body.split(/\s+/);
       if (kw === "check") { // %% check id %% — 그 종목 줄 뒤, 기록 앞
         if (cur) throw new ParseError(ln, "check 줄은 기록보다 앞에 있어야 함");
         const ex = doc.exercises.find(e => e.id === t[1]);
         if (t.length !== 2 || !ex) throw new ParseError(ln, "check 줄 형식: check id (그 종목 줄 뒤에)");
         ex.check = true;
+        delete ex.band;
+        continue;
+      }
+      if (kw === "band") { // %% band id %% — 그 종목 줄 뒤, 기록 앞
+        if (cur) throw new ParseError(ln, "band 줄은 기록보다 앞에 있어야 함");
+        const ex = doc.exercises.find(e => e.id === t[1]);
+        if (t.length !== 2 || !ex) throw new ParseError(ln, "band 줄 형식: band id (그 종목 줄 뒤에)");
+        ex.band = true;
+        delete ex.check;
         continue;
       }
       if (kw === "anyday") { // %% anyday id %% — 그 종목 줄 뒤, 기록 앞

@@ -6,7 +6,7 @@ import type { WorkspaceLeaf } from "obsidian";
 import type TlogPlugin from "./main.ts";
 import {
   LOG_PATH, GAP_DAYS, localDate, localTime, weekday, daysBetween, fmtShort, monthKey, shiftMonth, monthWeeks, modeOf, measure, fmtMeasure, fmtSet, historyOf, hints, weeklyTrend, monthlyTrend,
-  todayBlock, sessionAt, visibleExercises, lastEntryId, defaultDoc, newExercise, removeExercise, restoreExercise, renameExercise, stepOf, setStep, dayName, todayDay, setRoutine, setRun, setRunDay, setAnyDay, setHybrid, setCheck, setDone, stalestFirst, ANY_NAME, HYBRID_NAME, addDay, renameDay, moveDay, removeDay, ParseError,
+  todayBlock, sessionAt, visibleExercises, lastEntryId, defaultDoc, newExercise, removeExercise, restoreExercise, renameExercise, stepOf, setStep, dayName, todayDay, setRoutine, setRun, setRunDay, setAnyDay, setHybrid, setCheck, setBand, setDone, stalestFirst, ANY_NAME, HYBRID_NAME, addDay, renameDay, moveDay, removeDay, findByName, sameNameGroups, mergeSameNames, chestBack, splitChestBack, ParseError,
 } from "./logic.ts";
 import type { Doc, Exercise, Session, SetRec, HistItem, Mode } from "./logic.ts";
 import { readDoc, updateDoc, logFile } from "./store.ts";
@@ -21,14 +21,15 @@ const HISTORY_ROWS = 10;     // 기록 보기의 날짜별 줄 수
 const DEFAULT_REPS = 8;      // 기록이 전혀 없을 때의 횟수 초기값
 
 type Field = "kg" | "reps";
+type Kind = "kg" | "band" | "check"; // 더보기 → 기록 방식
 
 const round2 = (x: number): number => Math.round(x * 100) / 100;
 const fmtWhen = (iso: string): string => (iso.length >= 16 ? `${fmtShort(iso)} ${iso.slice(11, 16)}` : iso);
 const fmtSets = (sets: SetRec[]): string => sets.map(fmtSet).join("  ");
 /** 세트 목록 = 그 종목의 기준 합계(총량 kg, 맨몸이면 총 반복). */
 const fmtSetsTotal = (sets: SetRec[], mode: Mode): string => `${fmtSets(sets)} = ${fmtMeasure(measure(sets, mode), mode)}`;
-/** 무게 칸·기록 버튼의 무게. 0은 맨몸. */
-const kgText = (kg: number | null): string => (kg === 0 ? "맨몸" : `${kg} kg`);
+/** 무게 칸·기록 버튼의 무게. 0은 맨몸. 밴드 종목은 밴드에 적힌 숫자 그대로(단위 없음). */
+const kgText = (kg: number | null, band: boolean = false): string => (band ? String(kg) : kg === 0 ? "맨몸" : `${kg} kg`);
 const fmtDay = (date: string): string => `${fmtShort(date)} (${weekday(date)})`;
 
 /** 그 날짜보다 앞선 기록. 힌트·"지난번"·미리 채움은 이것만 본다(지난 날짜를 고칠 때는 그 날짜 기준). */
@@ -73,6 +74,7 @@ export class TlogView extends ItemView {
   private valueEl: Partial<Record<Field, HTMLElement>> = {};
   private recEl: HTMLElement | null = null;
   private recLabel = "기록";
+  private band = false;          // 지금 기록 화면의 종목이 밴드 방식인지
   private repeatTimer: number | null = null;
   private repeatInterval: number | null = null;
   private loadTimer: number | null = null;
@@ -176,8 +178,39 @@ export class TlogView extends ItemView {
     if (!this.doc && !this.error) el.createDiv({ cls: "tlog-note", text: "첫 기록을 하면 tlog.md 파일이 생깁니다" });
   }
 
+  /** 정리할 것이 있을 때만 홈 위에 나오는 배너: 같은 이름 종목 합치기, 가슴·등 나누기. 한 번 누르면 끝나고 사라진다. */
+  private renderTidy(el: HTMLElement, doc: Doc): void {
+    const dup = sameNameGroups(doc);
+    if (dup.length) {
+      const b = el.createDiv({ cls: "tlog-banner is-warn" });
+      b.createSpan({ text: `같은 이름으로 두 번 등록된 종목: ${dup.map(g => g[0].name).join(", ")}. 지난 기록까지 하나로 합칩니다.` });
+      const go = b.createEl("button", { text: "하나로 합치기" });
+      go.disabled = this.busy;
+      go.onclick = () => void this.editDays(mergeSameNames, "합치기");
+    }
+    const cb = chestBack(doc);
+    if (cb) {
+      const names = (list: Exercise[]): string => list.map(e => e.name).join(", ") || "없음";
+      const b = el.createDiv({ cls: "tlog-banner is-warn" });
+      b.createDiv({ text: "루틴의 가슴·등을 가슴과 등으로 나눕니다." });
+      b.createDiv({ cls: "tlog-note", text: `가슴: ${names(cb.chest)}` });
+      b.createDiv({ cls: "tlog-note", text: `등: ${names(cb.back)}` });
+      const go = b.createEl("button", { text: "가슴 / 등 나누기" });
+      go.disabled = this.busy;
+      go.onclick = () => void this.editDays(splitChestBack, "나누기");
+    }
+  }
+
+  /** 같은 이름의 종목이 이미 있으면 알리고 true. exceptId = 이름을 바꾸는 중인 종목 자신. */
+  private nameTaken(name: string, exceptId?: string): boolean {
+    const same = findByName(this.doc ?? defaultDoc(""), name, exceptId);
+    if (same) new Notice(`이미 있는 종목입니다: ${same.name}${same.hidden ? " (홈의 \"숨긴 종목\"에서 복원)" : ""}`);
+    return !!same;
+  }
+
   private renderHome(el: HTMLElement, doc: Doc, today: string, block: Session | null): void {
     this.renderBanners(el);
+    if (!this.error) this.renderTidy(el, doc);
     const { lastS, histOf } = pastOf(doc, today);
     const list = visibleExercises(doc);
     const hidden = doc.exercises.filter(e => e.hidden);
@@ -227,7 +260,7 @@ export class TlogView extends ItemView {
     };
     const row = (box: HTMLElement, ex: Exercise) => {
       const last = histOf(ex.id)[0];
-      const mode = modeOf(historyOf(doc.sessions, ex.id));
+      const mode = modeOf(historyOf(doc.sessions, ex.id), ex);
       this.renderExerciseCard(box, ex.name, ex.check ? [] : last?.sets ?? [], mode,
         last ? `지난번 ${fmtShort(last.date)}` : "아직 기록 없음", !this.error ? () => this.enterLog(ex.id) : null);
     };
@@ -237,7 +270,7 @@ export class TlogView extends ItemView {
       const box = section("오늘 한 운동", `${done.length}종목 · ${sets}세트`);
       for (const en of done) {
         const exOf = doc.exercises.find(e => e.id === en.id);
-        const mode = modeOf(historyOf(doc.sessions, en.id));
+        const mode = modeOf(historyOf(doc.sessions, en.id), exOf);
         const open = !!exOf && !exOf.hidden && !this.error;
         this.renderExerciseCard(box, exOf?.name ?? en.id, exOf?.check ? [] : en.sets, mode,
           exOf?.check ? "오늘 했다 ✓" : `오늘 ${en.sets.length}세트`, open ? () => this.enterLog(en.id) : null, true);
@@ -383,7 +416,7 @@ export class TlogView extends ItemView {
     const sets = block?.entries.find(e => e.id === ex.id)?.sets ?? [];
     const hist = histOf(ex.id);                       // 그 날짜 이전만: 힌트·지난번·미리 채움용
     const allHist = historyOf(doc.sessions, ex.id);    // 오늘 포함: 기록 보기용
-    const mode = modeOf(allHist);                     // 가장 최근 세션이 맨몸이면 총 반복 기준
+    const mode = modeOf(allHist, ex);                 // 밴드 종목이면 밴드 기준, 가장 최근 세션이 맨몸이면 총 반복 기준
     const last = hist[0] ?? null;
     if (this.editSet != null && this.editSet >= sets.length) this.editSet = null; // 수정 중이던 세트가 사라짐
     if (this.editSet == null && (this.valFor !== ex.id || this.kg == null || this.reps == null)) {
@@ -405,6 +438,7 @@ export class TlogView extends ItemView {
     head.createEl("h1", { cls: "tlog-exname", text: ex.name });
     head.createSpan({ cls: "tlog-position", text: idx >= 0 ? `${idx + 1} / ${list.length}` : "" });
     const step = stepOf(ex); // 이 기계의 무게 칸: 무게 −/+ 의 단위
+    this.band = !!ex.band;
     const dayWord = editingPast ? fmtShort(date) : "오늘";
     if (ex.check) {
       // 했다만 기록하는 종목: 무게·횟수 없이 큰 버튼 하나. 다시 누르면 취소.
@@ -423,16 +457,16 @@ export class TlogView extends ItemView {
       if (last) {
         previous.createDiv({ cls: "tlog-item-sets", text: fmtSets(last.sets) });
         previous.createDiv({ cls: "tlog-item-total", text: `${mode === "reps" ? "총 반복" : "총량"} ${fmtMeasure(measure(last.sets, mode), mode)}` });
-      } else previous.createDiv({ cls: "tlog-sub", text: "무게와 횟수를 정해 기록하세요" });
+      } else previous.createDiv({ cls: "tlog-sub", text: ex.band ? "밴드 숫자와 횟수를 정해 기록하세요" : "무게와 횟수를 정해 기록하세요" });
       if (!editingPast) for (const h of hints(hist, lastDate, today, mode)) previous.createDiv({ cls: "tlog-hint", text: h });
 
       // 무게·횟수 −/+ (숫자를 누르면 직접 입력), 그리고 기록 버튼. 세트를 수정 중이면 "n세트 수정"이 된다.
       const controls = el.createDiv({ cls: "tlog-controls" });
-      this.renderStepper(controls, "무게", "kg", step);
+      this.renderStepper(controls, ex.band ? "밴드" : "무게", "kg", step);
       this.renderStepper(controls, "횟수", "reps", 1);
       const editIdx = this.editSet;
       this.recLabel = editIdx != null ? `${editIdx + 1}세트 수정` : "기록";
-      const rec = controls.createEl("button", { cls: "tlog-main", text: `${this.recLabel}   ${kgText(this.kg)} × ${this.reps}회` });
+      const rec = controls.createEl("button", { cls: "tlog-main", text: this.recText() });
       rec.disabled = this.busy || this.editing !== null;
       rec.onclick = () => void (editIdx != null ? this.updateSet(editIdx) : this.logSet());
       this.recEl = rec;
@@ -492,7 +526,7 @@ export class TlogView extends ItemView {
       };
       if (this.showHistory) {
         this.renderCalendar(menu, doc, ex, today);
-        this.renderHistory(menu, allHist, !!ex.check);
+        this.renderHistory(menu, allHist, ex);
       }
       const pb = menu.createEl("button", { text: this.pickDate ? "날짜 고르기 닫기" : "지난 기록 고치기" });
       pb.onclick = () => { this.pickDate = !this.pickDate; this.showHistory = false; this.renaming = false; this.render(); };
@@ -535,22 +569,23 @@ export class TlogView extends ItemView {
       // 무게 칸: 이 기계가 몇 kg씩 올라가는지. 누르면 바로 저장되고 무게 −/+ 가 따라간다.
       if (!ex.check) {
         const stepRow = menu.createDiv({ cls: "tlog-today" });
-        stepRow.createSpan({ cls: "tlog-today-label", text: "무게 칸" });
+        stepRow.createSpan({ cls: "tlog-today-label", text: ex.band ? "밴드 칸" : "무게 칸" });
         for (const v of STEP_CHOICES) {
-          const b = stepRow.createEl("button", { cls: "tlog-setbtn", text: `${v} kg` });
+          const b = stepRow.createEl("button", { cls: "tlog-setbtn", text: ex.band ? String(v) : `${v} kg` });
           if (v === step) b.addClass("is-selected");
           b.disabled = this.busy;
           b.onclick = () => void this.setStep(ex.id, v);
         }
       }
-      // 기록 방식: 무게·횟수를 적을지, 했다·안 했다만 표시할지. 누르면 바로 저장된다(지난 기록은 그대로).
+      // 기록 방식: 무게·횟수를 적을지, 밴드 숫자·횟수를 적을지, 했다·안 했다만 표시할지. 누르면 바로 저장된다(지난 기록은 그대로).
       const kindRow = menu.createDiv({ cls: "tlog-today" });
       kindRow.createSpan({ cls: "tlog-today-label", text: "기록 방식" });
-      for (const [label, on] of [["무게·횟수", false], ["했다만", true]] as [string, boolean][]) {
+      const kind: Kind = ex.check ? "check" : ex.band ? "band" : "kg";
+      for (const [label, k] of [["무게·횟수", "kg"], ["밴드", "band"], ["했다만", "check"]] as [string, Kind][]) {
         const b = kindRow.createEl("button", { cls: "tlog-setbtn", text: label });
-        if (!!ex.check === on) b.addClass("is-selected");
+        if (kind === k) b.addClass("is-selected");
         b.disabled = this.busy;
-        b.onclick = () => void this.setCheck(ex.id, on);
+        b.onclick = () => void this.setKind(ex.id, k);
       }
       const syncBtn = menu.createEl("button", { text: "동기화" });
       syncBtn.onclick = () => { this.plugin.sync(); };
@@ -574,8 +609,9 @@ export class TlogView extends ItemView {
   private renderStepper(el: HTMLElement, label: string, field: Field, step: number): void {
     const row = el.createDiv({ cls: "tlog-stepper" });
     row.createSpan({ cls: "tlog-stepper-label", text: label });
+    const unit = field === "reps" ? "회" : this.band ? "" : "kg";
     const minus = row.createEl("button", { cls: "tlog-step", text: "−" });
-    minus.setAttribute("aria-label", `${label} ${step}${field === "kg" ? "kg" : "회"} 줄이기`);
+    minus.setAttribute("aria-label", `${label} ${step}${unit} 줄이기`);
     if (this.editing === field) {
       const inp = row.createEl("input", { cls: "tlog-valinput", type: "text" });
       inp.inputMode = field === "kg" ? "decimal" : "numeric";
@@ -601,27 +637,27 @@ export class TlogView extends ItemView {
       inp.onblur = apply;
       window.setTimeout(() => inp.focus(), 0);
     } else {
-      const valBtn = row.createEl("button", { cls: "tlog-value", text: field === "kg" ? kgText(this.kg) : `${this.reps}회` });
+      const valBtn = row.createEl("button", { cls: "tlog-value", text: field === "kg" ? kgText(this.kg, this.band) : `${this.reps}회` });
       valBtn.setAttribute("aria-label", `${label} 직접 입력`);
       valBtn.onclick = () => { this.editing = field; this.render(); };
       this.valueEl[field] = valBtn;
     }
     const plus = row.createEl("button", { cls: "tlog-step", text: "+" });
-    plus.setAttribute("aria-label", `${label} ${step}${field === "kg" ? "kg" : "회"} 늘리기`);
+    plus.setAttribute("aria-label", `${label} ${step}${unit} 늘리기`);
     this.bindRepeat(minus, field, -step);
     this.bindRepeat(plus, field, step);
   }
 
-  private renderHistory(el: HTMLElement, hist: HistItem[], check: boolean = false): void {
+  private renderHistory(el: HTMLElement, hist: HistItem[], ex: Exercise): void {
     const box = el.createDiv({ cls: "tlog-hist" });
     if (!hist.length) { box.createDiv({ cls: "tlog-note", text: "아직 기록이 없습니다" }); return; }
-    if (check) { // 했다만 기록하는 종목: 한 날짜만
+    if (ex.check) { // 했다만 기록하는 종목: 한 날짜만
       box.createDiv({ cls: "tlog-hist-title", text: `한 날 (${hist.length}번)` });
       for (const h of hist.slice(0, HISTORY_ROWS)) box.createDiv({ cls: "tlog-hist-row", text: `${fmtDay(h.date)}  ✓` });
       if (hist.length > HISTORY_ROWS) box.createDiv({ cls: "tlog-note", text: `… 이전 ${hist.length - HISTORY_ROWS}번은 tlog.md에` });
       return;
     }
-    const mode = modeOf(hist);
+    const mode = modeOf(hist, ex);
     const word = mode === "reps" ? "총 반복" : "총량";
     box.createDiv({ cls: "tlog-hist-title", text: `날짜별 (세트 = ${word})` });
     for (const h of hist.slice(0, HISTORY_ROWS)) box.createDiv({ cls: "tlog-hist-row", text: `${h.date}  ${fmtSetsTotal(h.sets, mode)}` });
@@ -679,13 +715,21 @@ export class TlogView extends ItemView {
     await this.load();
   }
 
-  /** 더보기 → 기록 방식: 무게·횟수(false) 또는 했다만(true). */
-  private async setCheck(id: string, on: boolean): Promise<void> {
+  /** 기록 버튼 글자: "기록   60 kg × 8회", 밴드 종목은 "기록   밴드 50 × 12회". */
+  private recText(): string {
+    return `${this.recLabel}   ${this.band ? "밴드 " : ""}${kgText(this.kg, this.band)} × ${this.reps}회`;
+  }
+
+  /** 더보기 → 기록 방식: 무게·횟수, 밴드, 했다만 중 하나. */
+  private async setKind(id: string, kind: Kind): Promise<void> {
     if (this.busy) return;
     this.busy = true;
     this.render();
     try {
-      await updateDoc(this.app, (doc) => { if (!setCheck(doc, id, on)) throw new Error("그 종목이 이미 없습니다"); });
+      await updateDoc(this.app, (doc) => {
+        const ok = kind === "check" ? setCheck(doc, id, true) : setCheck(doc, id, false) && setBand(doc, id, kind === "band");
+        if (!ok) throw new Error("그 종목이 이미 없습니다");
+      });
       this.plugin.lastWriteAt = Date.now();
       this.editSet = null;
     } catch (e) {
@@ -750,6 +794,7 @@ export class TlogView extends ItemView {
   private async addExercise(name: string): Promise<void> {
     if (this.busy) return;
     if (!name.trim()) { new Notice("종목 이름을 입력하세요"); return; }
+    if (this.nameTaken(name)) return;
     let newId = "";
     this.busy = true;
     this.render();
@@ -812,6 +857,7 @@ export class TlogView extends ItemView {
   private async renameExercise(id: string, name: string): Promise<void> {
     if (this.busy) return;
     if (!name.trim()) { new Notice("종목 이름을 입력하세요"); return; }
+    if (this.nameTaken(name, id)) return;
     this.busy = true;
     this.render();
     try {
@@ -868,8 +914,8 @@ export class TlogView extends ItemView {
     addIn.onkeydown = (e: KeyboardEvent) => { if (e.key === "Enter") doAdd(); };
   }
 
-  /** 루틴 날 목록을 고쳐 저장한다. 더보기·편집은 열어 둔 채로. */
-  private async editDays(mutate: (doc: Doc) => void): Promise<void> {
+  /** 루틴 날 목록을 고쳐(또는 홈 배너의 정리를) 저장한다. 더보기·편집은 열어 둔 채로. */
+  private async editDays(mutate: (doc: Doc) => void, what: string = "루틴 날 저장"): Promise<void> {
     if (this.busy) return;
     this.busy = true;
     this.render();
@@ -877,7 +923,7 @@ export class TlogView extends ItemView {
       await updateDoc(this.app, mutate);
       this.plugin.lastWriteAt = Date.now();
     } catch (e) {
-      new Notice(e instanceof ParseError ? `${LOG_PATH} ${e.message}` : `루틴 날 저장 실패: ${String(e)}`);
+      new Notice(e instanceof ParseError ? `${LOG_PATH} ${e.message}` : `${what} 실패: ${String(e)}`);
     }
     this.busy = false;
     await this.load();
@@ -976,7 +1022,7 @@ export class TlogView extends ItemView {
     const go = (id: string) => { this.editDate = day === today ? null : day; this.enterLog(id); };
     for (const en of s?.entries ?? []) {
       const exOf = doc.exercises.find(e => e.id === en.id);
-      const mode = modeOf(historyOf(doc.sessions, en.id));
+      const mode = modeOf(historyOf(doc.sessions, en.id), exOf);
       const b = panel.createEl("button", { cls: "tlog-pick", text: `${exOf?.name ?? en.id}  ${exOf?.check ? "✓" : fmtSetsTotal(en.sets, mode)}` });
       b.disabled = this.busy || !exOf || exOf.hidden; // 숨긴 종목은 기록 화면을 열 수 없다
       b.onclick = () => go(en.id);
@@ -1023,7 +1069,7 @@ export class TlogView extends ItemView {
   private renderDatePicker(el: HTMLElement, doc: Doc, ex: Exercise, today: string): void {
     const box = el.createDiv({ cls: "tlog-add" });
     const hist = historyOf(doc.sessions, ex.id);
-    const mode = modeOf(hist);
+    const mode = modeOf(hist, ex);
     const past = hist.filter(h => h.date !== today);
     if (!past.length) { box.createDiv({ cls: "tlog-note", text: "이 종목의 지난 기록이 없습니다" }); return; }
     box.createDiv({ cls: "tlog-note", text: ex.check ? "이 종목을 한 날짜입니다. 누르면 그 날짜의 화면이 열리고, 했다 표시를 취소할 수 있습니다." : "이 종목을 한 날짜입니다. 누르면 그 날짜의 기록 화면이 열리고, 세트를 추가·수정·삭제하면 그 날짜로 저장됩니다." });
@@ -1042,8 +1088,8 @@ export class TlogView extends ItemView {
       if (field === "kg") this.kg = Math.max(0, round2((this.kg ?? 0) + delta));
       else this.reps = Math.max(1, (this.reps ?? DEFAULT_REPS) + delta);
       const v = this.valueEl[field];
-      if (v) v.setText(field === "kg" ? kgText(this.kg) : `${this.reps}회`);
-      if (this.recEl) this.recEl.setText(`${this.recLabel}   ${kgText(this.kg)} × ${this.reps}회`);
+      if (v) v.setText(field === "kg" ? kgText(this.kg, this.band) : `${this.reps}회`);
+      if (this.recEl) this.recEl.setText(this.recText());
     };
     this.registerDomEvent(btn, "pointerdown", (e: PointerEvent) => {
       e.preventDefault();
