@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   localDate, localTime, daysBetween, shiftDate, weekStart, weekday, shiftMonth, monthWeeks, volume, fmtVol, modeOf, measure, fmtMeasure, fmtSet, totalReps, bestSet, historyOf, weeklyTrend, monthlyTrend, hints,
   todayBlock, sessionAt, visibleExercises, lastEntryId, toLogText, parseLogText, defaultDoc, newExercise, slugId, removeExercise, restoreExercise,
-  renameExercise, findByName, sameNameGroups, mergeSameNames, chestBack, splitChestBack, setStep, stepOf, DEFAULT_STEP, ParseError,
+  renameExercise, findByName, sameNameGroups, mergeSameNames, mergeExercise, chestBack, splitChestBack, setStep, stepOf, DEFAULT_STEP, ParseError,
   DEFAULT_DAYS, LEGACY_DAYS, ANY_NAME, HYBRID_NAME, setAnyDay, setHybrid, setCheck, setBand, setDone, DONE_SET, lastDone, stalestFirst, dayName, nextDay, nextAfter, setRoutine, setRunDay, sessionDay, todayDay, setRun, addDay, renameDay, moveDay, removeDay,
 } from "../src/logic.ts";
 import type { SetRec, Doc, HistItem, Session } from "../src/logic.ts";
@@ -516,6 +516,18 @@ test("같은 이름: 띄어쓰기 무시하고 찾기, 하나로 합치면 기�
   d2.exercises.push({ id: "a", name: "밴드컬", hidden: false, band: true }, { id: "b", name: "밴드컬", hidden: true });
   assert.deepEqual(sameNameGroups(d2), []);
   assert.equal(findByName(d2, "밴드컬", "a")!.id, "b");
+});
+test("다른 이름 합치기: 고른 종목으로 기록이 옮겨 가고 설정·이름은 고른 종목 것", () => {
+  const doc = parseLogText(HEAD + [
+    "%% ex lat 랫풀다운 %%", "%% routine lat d1 %%", "%% ex latm 랫풀다운 머신 %%", "%% step latm 5 %%", "%% ex b 밴드 %%", "%% band b %%",
+    "2026-11-09 session", "2026-11-09 lat 35x15", "2026-11-25 session", "2026-11-25 latm 35x15 40x10", ""].join("\n"));
+  assert.equal(mergeExercise(doc, "latm", "latm"), false);
+  assert.equal(mergeExercise(doc, "latm", "nope"), false);
+  assert.equal(mergeExercise(doc, "latm", "b"), false); // 기록 방식이 다름
+  assert.equal(mergeExercise(doc, "latm", "lat"), true);
+  assert.deepEqual(doc.exercises.filter(e => e.id.startsWith("lat")), [{ id: "lat", name: "랫풀다운", hidden: false, routine: "d1", step: 5 }]);
+  assert.deepEqual(historyOf(doc.sessions, "lat"), H(["2026-11-25", "35x15 40x10"], ["2026-11-09", "35x15"]));
+  assert.deepEqual(parseLogText(toLogText(doc)), doc);
 });
 test("가슴·등 나누기: 이름으로 갈라 가슴 바로 뒤에 등을 넣고, 한 번만", () => {
   const doc = defaultDoc("x");

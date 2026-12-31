@@ -6,7 +6,7 @@ import type { WorkspaceLeaf } from "obsidian";
 import type TlogPlugin from "./main.ts";
 import {
   LOG_PATH, GAP_DAYS, localDate, localTime, weekday, daysBetween, fmtShort, monthKey, shiftMonth, monthWeeks, modeOf, measure, fmtMeasure, fmtSet, historyOf, hints, weeklyTrend, monthlyTrend,
-  todayBlock, sessionAt, visibleExercises, lastEntryId, defaultDoc, newExercise, removeExercise, restoreExercise, renameExercise, stepOf, setStep, dayName, todayDay, setRoutine, setRun, setRunDay, setAnyDay, setHybrid, setCheck, setBand, setDone, stalestFirst, ANY_NAME, HYBRID_NAME, addDay, renameDay, moveDay, removeDay, findByName, sameNameGroups, mergeSameNames, chestBack, splitChestBack, ParseError,
+  todayBlock, sessionAt, visibleExercises, lastEntryId, defaultDoc, newExercise, removeExercise, restoreExercise, renameExercise, stepOf, setStep, dayName, todayDay, setRoutine, setRun, setRunDay, setAnyDay, setHybrid, setCheck, setBand, setDone, stalestFirst, ANY_NAME, HYBRID_NAME, addDay, renameDay, moveDay, removeDay, findByName, sameNameGroups, mergeSameNames, sameKind, mergeExercise, chestBack, splitChestBack, ParseError,
 } from "./logic.ts";
 import type { Doc, Exercise, Session, SetRec, HistItem, Mode } from "./logic.ts";
 import { readDoc, updateDoc, logFile } from "./store.ts";
@@ -67,6 +67,8 @@ export class TlogView extends ItemView {
   homeCal = false;               // 홈: 달력 펼침
   pickDate = false;              // 더보기: 지난 날짜 목록
   renaming = false;              // 더보기: 이름 입력칸
+  merging = false;               // 더보기: 합칠 종목 목록
+  mergeTo: string | null = null; // 합칠 상대로 고른 종목 id(확인 전)
   adding = false;                // 홈: 새 종목 입력칸
   showHidden = false;            // 홈: 숨긴 종목 목록
   confirmDelete = false;
@@ -393,6 +395,8 @@ export class TlogView extends ItemView {
     this.calAdd = null;
     this.pickDate = false;
     this.renaming = false;
+    this.merging = false;
+    this.mergeTo = null;
     this.editingDays = false;
     this.adding = false;
     this.showHidden = false;
@@ -513,7 +517,7 @@ export class TlogView extends ItemView {
     next.onclick = () => { if (nextEx) this.enterLog(nextEx.id); };
 
     // 더보기
-    const more = el.createEl("button", { cls: "tlog-link", text: this.menuOpen ? "닫기" : "더보기 ⋯" });
+    const more = el.createEl("button", { cls: "tlog-more", text: this.menuOpen ? "닫기" : "더보기 ⋯" });
     more.setAttribute("aria-expanded", String(this.menuOpen));
     more.onclick = () => { this.menuOpen = !this.menuOpen; this.showHistory = false; this.confirmDelete = false; this.render(); };
     if (this.menuOpen) {
@@ -543,6 +547,9 @@ export class TlogView extends ItemView {
         nameIn.onkeydown = (e: KeyboardEvent) => { if (e.key === "Enter") void this.renameExercise(ex.id, nameIn.value); };
         window.setTimeout(() => nameIn.focus(), 0);
       }
+      const mb = menu.createEl("button", { text: this.merging ? "합치기 취소" : "다른 종목과 합치기" });
+      mb.onclick = () => { this.merging = !this.merging; this.mergeTo = null; this.render(); };
+      if (this.merging) this.renderMerge(menu, doc, ex, allHist.length);
       // 루틴: 이 종목을 어느 날에 할지. 누르면 바로 저장되고 홈의 "오늘" 묶음이 따라간다.
       const routineRow = menu.createDiv({ cls: "tlog-today" });
       routineRow.createSpan({ cls: "tlog-today-label", text: "루틴" });
@@ -1063,6 +1070,46 @@ export class TlogView extends ItemView {
         b.onclick = () => go(e.id);
       }
     }
+  }
+
+  /** 더보기 → 다른 종목과 합치기: 상대를 고르고(같은 묶음 먼저), 무엇이 바뀌는지 확인한 뒤 합친다. */
+  private renderMerge(el: HTMLElement, doc: Doc, ex: Exercise, days: number): void {
+    const box = el.createDiv({ cls: "tlog-add" });
+    const to = doc.exercises.find(e => e.id === this.mergeTo);
+    if (to) {
+      box.createDiv({ cls: "tlog-note", text: `"${ex.name}"의 기록 ${days}일치를 "${to.name}"(으)로 옮기고 "${ex.name}"은(는) 목록에서 없앱니다. 되돌릴 수 없습니다.` });
+      const go = box.createEl("button", { cls: "tlog-main", text: "합치기" });
+      go.disabled = this.busy;
+      go.onclick = () => void this.mergeInto(ex.id, to.id);
+      return;
+    }
+    const near = (e: Exercise): boolean => !!ex.routine && e.routine === ex.routine;
+    const list = visibleExercises(doc).filter(e => e.id !== ex.id && sameKind(e, ex));
+    box.createDiv({ cls: "tlog-note", text: "어느 종목으로 합칠까요? 고른 종목의 이름이 남습니다." });
+    for (const e of [...list.filter(near), ...list.filter(x => !near(x))]) {
+      const b = box.createEl("button", { cls: "tlog-pick", text: e.name });
+      b.disabled = this.busy;
+      b.onclick = () => { this.mergeTo = e.id; this.render(); };
+    }
+  }
+
+  /** 종목을 다른 종목으로 합치고 남은 종목의 화면으로 간다. */
+  private async mergeInto(from: string, to: string): Promise<void> {
+    if (this.busy) return;
+    this.busy = true;
+    this.render();
+    try {
+      await updateDoc(this.app, (doc) => { if (!mergeExercise(doc, from, to)) throw new Error("합칠 수 없는 종목입니다"); });
+      this.plugin.lastWriteAt = Date.now();
+      this.exId = to;
+      this.valFor = "";
+      this.resetPanels();
+      new Notice("하나로 합쳤습니다");
+    } catch (e) {
+      new Notice(e instanceof ParseError ? `${LOG_PATH} ${e.message}` : `합치기 실패: ${String(e)}`);
+    }
+    this.busy = false;
+    await this.load();
   }
 
   /** 더보기 → 지난 기록 고치기: 이 종목을 한 지난 날짜 전부(최신 우선). 누르면 그 날짜의 기록 화면이 된다. */

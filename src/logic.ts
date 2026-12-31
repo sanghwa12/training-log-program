@@ -290,28 +290,36 @@ export function sameNameGroups(doc: Doc): Exercise[][] {
   return [...m.values()].filter(g => g.length > 1);
 }
 
-/** 이름이 같은 종목을 파일에서 먼저 나온 종목 하나로 합친다. 기록은 모두 옮기고, 같은 날 둘 다 했으면 세트를 이어 붙인다. */
-export function mergeSameNames(doc: Doc): void {
-  for (const [keep, ...rest] of sameNameGroups(doc)) {
-    for (const ex of rest) {
-      for (const s of doc.sessions) {
-        const from = s.entries.find(e => e.id === ex.id);
-        if (!from) continue;
-        const to = s.entries.find(e => e.id === keep.id);
-        if (to) { to.sets.push(...from.sets); s.entries.splice(s.entries.indexOf(from), 1); }
-        else from.id = keep.id;
-      }
-      // 남는 종목에 없는 설정만 가져온다. 한쪽이라도 목록에 보이면 보이게.
-      if (!keep.routine && !keep.any && !keep.hybrid) {
-        if (ex.routine) keep.routine = ex.routine;
-        if (ex.any) keep.any = true;
-        if (ex.hybrid) keep.hybrid = true;
-      }
-      if (keep.step == null && ex.step != null) keep.step = ex.step;
-      if (!ex.hidden) keep.hidden = false;
-      doc.exercises.splice(doc.exercises.indexOf(ex), 1);
-    }
+/** 기록 방식이 같은가. 다르면 숫자의 뜻이 달라 합칠 수 없다. */
+export const sameKind = (a: Exercise, b: Exercise): boolean => !!a.check === !!b.check && !!a.band === !!b.band;
+
+/** 종목 from을 to로 합친다: 기록을 모두 옮기고(같은 날 둘 다 했으면 세트를 이어 붙임) from은 없앤다. 이름은 to의 것. 없는 종목·같은 종목·기록 방식이 다르면 false. */
+export function mergeExercise(doc: Doc, from: string, to: string): boolean {
+  const ex = doc.exercises.find(e => e.id === from);
+  const keep = doc.exercises.find(e => e.id === to);
+  if (!ex || !keep || ex === keep || !sameKind(ex, keep)) return false;
+  for (const s of doc.sessions) {
+    const src = s.entries.find(e => e.id === from);
+    if (!src) continue;
+    const dst = s.entries.find(e => e.id === to);
+    if (dst) { dst.sets.push(...src.sets); s.entries.splice(s.entries.indexOf(src), 1); }
+    else src.id = to;
   }
+  // 남는 종목에 없는 설정만 가져온다. 한쪽이라도 목록에 보이면 보이게.
+  if (!keep.routine && !keep.any && !keep.hybrid) {
+    if (ex.routine) keep.routine = ex.routine;
+    if (ex.any) keep.any = true;
+    if (ex.hybrid) keep.hybrid = true;
+  }
+  if (keep.step == null && ex.step != null) keep.step = ex.step;
+  if (!ex.hidden) keep.hidden = false;
+  doc.exercises.splice(doc.exercises.indexOf(ex), 1);
+  return true;
+}
+
+/** 이름이 같은 종목을 파일에서 먼저 나온 종목 하나로 합친다. */
+export function mergeSameNames(doc: Doc): void {
+  for (const [keep, ...rest] of sameNameGroups(doc)) for (const ex of rest) mergeExercise(doc, ex.id, keep.id);
 }
 
 /** 어느 세션에든 이 종목의 세트가 있는가. */

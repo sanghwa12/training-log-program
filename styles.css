@@ -10,6 +10,9 @@
   line-height: 1.5;
   container-type: inline-size;
 }
+/* 폰에서는 Obsidian의 떠 있는 아래쪽 버튼들이 화면을 덮는다. 끝까지 내리면 마지막 버튼이 그 위로 올라오도록 비워 둔다. */
+.is-mobile .tlog-view { padding-bottom: calc(72px + env(safe-area-inset-bottom)); }
+.tlog-view button.tlog-more { display: block; width: 100%; margin-top: 12px; }
 .tlog-view .tlog-content { width: 100%; max-width: 600px; margin: 0 auto; }
 .tlog-view *, .tlog-view *::before, .tlog-view *::after { box-sizing: border-box; }
 .tlog-view button {
